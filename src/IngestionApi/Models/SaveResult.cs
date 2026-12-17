@@ -1,9 +1,10 @@
-﻿namespace IngestionApi.Models
+namespace IngestionApi.Models
 {
     public enum SaveResult
     {
         Saved,
         Duplicate,
-        Failed
+        /// <summary>Transient database failure; the caller may retry.</summary>
+        TransientFailure
     }
 }

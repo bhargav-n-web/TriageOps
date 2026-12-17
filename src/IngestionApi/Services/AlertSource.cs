@@ -1,41 +1,39 @@
-﻿using Dapper;
+using Dapper;
 using IngestionApi.Models;
 using Npgsql;
-using NpgsqlTypes;
-using System.Data;
-using System.Text.Json;
 
 namespace IngestionApi.Services
 {
-    public class AlertSource:IAlertSource
+    public class AlertSource : IAlertSource
     {
         private readonly NpgsqlDataSource _db;
-        public AlertSource(NpgsqlDataSource db)
+        private readonly ILogger<AlertSource> _logger;
+
+        public AlertSource(NpgsqlDataSource db, ILogger<AlertSource> logger)
         {
             _db = db;
+            _logger = logger;
         }
+
         public async Task<SaveResult> SaveAsync(SourceInfo source, string dedupKey, string rawBody, CancellationToken ct)
         {
-            using var conn = await _db.OpenConnectionAsync(ct);
-            var parameters = new DynamicParameters();
-            parameters.Add("param_tenant_id", source.TenantId);
-            parameters.Add("param_source_id", source.Id);
-            parameters.Add("param_dedup_key", dedupKey);
-            parameters.Add("param_payload", rawBody);
-            parameters.Add("param_result", dbType: DbType.String, direction: ParameterDirection.InputOutput);
-            parameters.Add("param_alert_id", dbType: DbType.Guid, direction: ParameterDirection.InputOutput);
             try
             {
-                await conn.ExecuteAsync("CALL recieve_alerts(@param_tenant_id, @param_source_id, @param_dedup_key, @param_payload::jsonb, @param_result, @param_alert_id)", parameters);
-                string status = parameters.Get<string>("param_result");
-                if (!string.IsNullOrEmpty(status) || status.Equals("duplicate"))
-                    return SaveResult.Duplicate;
-                return SaveResult.Saved;
+                await using var conn = await _db.OpenConnectionAsync(ct);
+                // receive_alert returns the new alert id, or NULL when it was a duplicate.
+                // tenant_id always comes from the source row, never from the request body.
+                var newId = await conn.ExecuteScalarAsync<Guid?>(new CommandDefinition(
+                    "select receive_alert(@tenantId, @sourceId, @dedupKey, @payload::jsonb)",
+                    new { tenantId = source.TenantId, sourceId = source.Id, dedupKey, payload = rawBody },
+                    cancellationToken: ct));
+                return newId.HasValue ? SaveResult.Saved : SaveResult.Duplicate;
             }
-            catch (Exception ex) {
-
-                return SaveResult.Failed;
+            catch (NpgsqlException ex) when (ex.IsTransient)
+            {
+                _logger.LogWarning(ex, "Transient database error while saving alert for source {SourceId}", source.Id);
+                return SaveResult.TransientFailure;
             }
+            // Anything else (bad SQL, FK violation...) is a bug: let it reach the exception handler (500).
         }
     }
 }

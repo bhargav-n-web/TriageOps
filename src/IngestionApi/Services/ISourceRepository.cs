@@ -1,7 +1,7 @@
-﻿using IngestionApi.Models;
+using IngestionApi.Models;
 namespace IngestionApi.Services
 {
-    public interface ISourceRepositry
+    public interface ISourceRepository
     {
         Task<SourceInfo?> FindByIdAsync(Guid id, CancellationToken ct);
     }

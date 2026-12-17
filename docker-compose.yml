@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: triageops
+      POSTGRES_USER: triageops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in a local .env file}
+    ports: ["5432:5432"]
+    volumes:
+      # initdb.d only runs top-level files, in name order, on first start of an empty volume
+      - ./db/migrations/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+      - ./db/migrations/002_receive_alert_function.sql:/docker-entrypoint-initdb.d/002_receive_alert_function.sql:ro
+      - ./db/seed/dev_seed.sql:/docker-entrypoint-initdb.d/900_dev_seed.sql:ro

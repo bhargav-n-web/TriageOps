@@ -1,69 +1,92 @@
-﻿using IngestionApi.Models;
+using IngestionApi.Models;
 using IngestionApi.Services;
-using Microsoft.AspNetCore.Mvc.ViewFeatures;
-using System.Diagnostics;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices.Marshalling;
-using System.Text;
+using Microsoft.AspNetCore.Http.Features;
 using System.Text.Json;
 
 namespace IngestionApi.Endpoints
 {
-    public static  class WebhookEndpoints
+    public static class WebhookEndpoints
     {
+        private const int MaxIdempotencyKeyLength = 200;
+
+        // Hash of a throw-away key: lets unknown/inactive sources do the same hashing work
+        // as real ones, so response time does not reveal which source ids exist.
+        private static readonly string DummyHash = ApiKeyHasher.Hash("dummy");
+
         public static void MapWebhookEndpoints(this IEndpointRouteBuilder app)
         {
-            app.MapPost("v1/webhooks/{sourceId:guid}", RecieveAlert);
-
+            app.MapPost("v1/webhooks/{sourceId:guid}", ReceiveAlert);
         }
-        private static async Task<IResult> RecieveAlert(Guid sourceId,
+
+        private static async Task<IResult> ReceiveAlert(
+            Guid sourceId,
             HttpRequest request,
-            HttpRequest response,
-            ISourceRepositry sources,
+            HttpResponse response,
+            ISourceRepository sources,
             IDedupKeyService dedup,
-            ILogger<Program> logger,
+            ILogger<IAlertSource> logger,
             IConfiguration configuration,
             IAlertSource alertSource,
             CancellationToken ct)
         {
-            var traceId = Activity.Current?.ToString() ?? request.HttpContext.TraceIdentifier;
-            response.Headers["X-Trace-Id"]=traceId; 
+            response.Headers["X-Trace-Id"] = request.HttpContext.TraceIdentifier;
+
+            // --- auth: same 401 for missing key, unknown source, inactive source, wrong key ---
             var providedKey = request.Headers["X-Api-Key"].ToString();
             var source = await sources.FindByIdAsync(sourceId, ct);
-            if (sourceId == null || !source.IsActive || string.IsNullOrEmpty(providedKey))
+            var keyOk = ApiKeyHasher.Matches(providedKey, source?.SecretHash ?? DummyHash);
+            if (source is null || !source.IsActive || string.IsNullOrEmpty(providedKey) || !keyOk)
             {
+                // never log the key or any hash
+                logger.LogWarning("Rejected webhook request for source {SourceId}", sourceId);
                 return Results.Unauthorized();
             }
-            if (!ApiKeyHasher.Matches(providedKey,source.SecretHash))
-            {
-                logger.LogWarning(string.Format("Rejected request for source {0}"),sourceId);
-                return Results.Unauthorized();
-            }
-            if (!request.HasJsonContentType())
-            {
-                return Results.Json("Json Type Request Only Accepted");
-            }
-            using var reader = new StreamReader(request.Body);
-            var rawBody = await reader.ReadToEndAsync(ct);
-            JsonDocument doc=JsonDocument.Parse(rawBody);
-            var idempotencyKey = request.Headers["Idempotency-Key"].ToString();
-            if (idempotencyKey.Length > 0)
-            {
-                return Results.BadRequest("Key Too Long");
-            }
-            var dedupkey = dedup.ComputeDedupKey(sourceId, idempotencyKey, doc.RootElement, rawBody);
-            doc.Dispose();
-            int.TryParse(configuration["Ingestion:MaxSaveAttemps"], out int max_attempts);
-            for (int attempts = 1; attempts <= max_attempts; attempts++)
-            {
-                var status = await alertSource.SaveAsync(source, dedupkey, rawBody, ct);
-                if (status == SaveResult.Saved || status == SaveResult.Duplicate)
-                {
-                    return Results.Accepted(new ReceiveAlertResponse().Status);
-                }
 
+            // --- body checks ---
+            if (!request.HasJsonContentType())
+                return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+
+            var maxBodyBytes = configuration.GetValue("Ingestion:MaxBodyBytes", 1_048_576);
+            if (request.ContentLength > maxBodyBytes)
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            var sizeFeature = request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (sizeFeature is { IsReadOnly: false })
+                sizeFeature.MaxRequestBodySize = maxBodyBytes;   // also covers chunked uploads
+
+            string rawBody;
+            using (var reader = new StreamReader(request.Body))
+                rawBody = await reader.ReadToEndAsync(ct);
+
+            var idempotencyKey = request.Headers["Idempotency-Key"].ToString();
+            if (idempotencyKey.Length > MaxIdempotencyKeyLength)
+                return Results.BadRequest("Idempotency-Key too long");
+
+            string dedupKey;
+            try
+            {
+                using var doc = JsonDocument.Parse(rawBody);
+                dedupKey = dedup.ComputeDedupKey(sourceId, idempotencyKey, doc.RootElement, rawBody);
             }
-            return Results.InternalServerError(new ErrorAlertResponse().Status);
+            catch (JsonException)
+            {
+                return Results.BadRequest("Invalid JSON");
+            }
+
+            // --- save, retrying only transient database errors ---
+            var maxAttempts = Math.Max(1, configuration.GetValue("Ingestion:MaxSaveAttempts", 3));
+            var delayMs = configuration.GetValue("Ingestion:RetryDelayMs", 200);
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                var result = await alertSource.SaveAsync(source, dedupKey, rawBody, ct);
+                if (result is SaveResult.Saved or SaveResult.Duplicate)
+                    return Results.Accepted(value: new ReceiveAlertResponse());   // 202 for new AND duplicate
+
+                if (attempt < maxAttempts)
+                    await Task.Delay(delayMs * attempt, ct);
+            }
+
+            response.Headers.RetryAfter = configuration.GetValue("Ingestion:RetryAfterSeconds", 5).ToString();
+            return Results.Json(new ErrorAlertResponse(), statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
 }
