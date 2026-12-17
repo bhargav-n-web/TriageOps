@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/DataBase/">
+    <Project Path="DataBase_/DataBase_.sqlproj" Id="d91ddb1b-ff70-4892-aa82-5c4233df831f">
+      <Build Solution="Release|*" />
+      <Deploy />
+    </Project>
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/IngestionApi/IngestionApi.csproj" />
+  </Folder>
+</Solution>

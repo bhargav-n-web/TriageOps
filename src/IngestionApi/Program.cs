@@ -1,0 +1,16 @@
+using IngestionApi.Endpoints;
+using IngestionApi.Features.Health;
+using IngestionApi.Services;
+using Npgsql;
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("Postgres") ?? throw new InvalidOperationException("Missing Connection String");
+builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
+builder.Services.AddSingleton<ISourceRepositry, SourceRepositry>();
+builder.Services.AddSingleton<ISourceRepositry, SourceRepositry>();
+builder.Services.AddSingleton<IDedupKeyService, DedupKeyService>();
+builder.Services.AddSingleton<IAlertSource, AlertSource>();
+var app = builder.Build();
+app.MapGet("/", () => "Hello World!");
+app.MapHealthEndpoints();
+app.MapWebhookEndpoints();
+app.Run();
